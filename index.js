@@ -2,6 +2,7 @@ const express = require("express");
 const cors = require("cors");
 const { MercadoPagoConfig, Preference } = require("mercadopago");
 const axios = require("axios");
+const QRCode = require("qrcode");
 const http = require("http");
 const { Server } = require("socket.io");
 
@@ -28,7 +29,11 @@ const client = new MercadoPagoConfig({
     accessToken: process.env.MP_ACCESS_TOKEN?.trim()
 });
 
-const GAS_URL = "https://servidorusuarios.onrender.com";
+const GAS_URL = process.env.GAS_URL || "https://servidorusuarios.onrender.com";
+// Backend de las tareas (Modo Tarea): de ahí sale el precio de cada guía. Nunca se confía en el precio que manda el navegador.
+const JUEZ_URL = process.env.JUEZ_URL || "https://juez-backend.onrender.com/exec";
+// Solo cambia en pruebas locales (Mercado Pago simulado); en producción queda la API real.
+const MP_API = (process.env.MP_API_URL || "https://api.mercadopago.com").replace(/\/$/, "");
 const MP_USER_ID = process.env.MP_USER_ID?.trim();
 const MP_POS_ID = process.env.MP_POS_ID?.trim();
 
@@ -186,7 +191,7 @@ app.get("/debug-mp", async (req, res) => {
     const headers = { Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN?.trim()}` };
 
     try {
-        const user = await axios.get("https://api.mercadopago.com/users/me", { headers });
+        const user = await axios.get(`${MP_API}/users/me`, { headers });
         resultado.cuenta = {
             id: user.data.id,
             nickname: user.data.nickname,
@@ -256,7 +261,7 @@ app.post("/crear-qr", async (req, res) => {
 
         console.log(`[QR] Orden ${external_reference} | external_reference length: ${refData.length} caracteres`);
 
-        const url = `https://api.mercadopago.com/instore/orders/qr/seller/collectors/${MP_USER_ID}/pos/${MP_POS_ID}/qrs`;
+        const url = `${MP_API}/instore/orders/qr/seller/collectors/${MP_USER_ID}/pos/${MP_POS_ID}/qrs`;
 
         const payload = {
             external_reference: refData,
@@ -291,6 +296,77 @@ app.post("/crear-qr", async (req, res) => {
     }
 });
 
+// 🎓 QR PARA DESBLOQUEAR UNA GUÍA DEL MODO TAREA
+// El navegador solo dice quién es el alumno y qué guía quiere. El precio y el estado de la guía se
+// consultan al backend de tareas (listarGuias), así nadie puede pagar menos editando la página.
+// Devuelve el QR ya dibujado (imagen en base64), para que el sitio no necesite ninguna librería de QR.
+app.post("/crear-qr-guia", async (req, res) => {
+    const nombre = String(req.body?.nombre ?? "").trim().slice(0, 60);
+    const apellido = String(req.body?.apellido ?? "").trim().slice(0, 60);
+    const guiaId = Number(req.body?.guiaId);
+
+    if (!nombre || !apellido || !Number.isInteger(guiaId) || guiaId < 1) {
+        return res.status(400).json({ error: "Datos incompletos" });
+    }
+
+    let guia;
+    try {
+        const { data } = await axios.get(JUEZ_URL, {
+            params: { funcion: "listarGuias", nombre, apellido },
+            timeout: 45000 // el backend de tareas puede estar dormido (Render gratis)
+        });
+        if (!data?.resultado) {
+            return res.status(404).json({ error: data?.mensaje || "No encontramos tus guías." });
+        }
+        guia = (data.guias || []).find(g => Number(g.id) === guiaId);
+    } catch (e) {
+        console.error("[QR guía] No se pudo consultar listarGuias:", e.message);
+        return res.status(502).json({ error: "No pudimos consultar el precio de la guía. Probá de nuevo en un momento." });
+    }
+
+    if (!guia) return res.status(404).json({ error: "No encontramos esa guía." });
+    if (guia.estado === "Iniciado") return res.status(409).json({ error: "Esa guía ya está habilitada." });
+
+    const monto = Math.round(Number(guia.precio) * 100) / 100;
+    if (!Number.isFinite(monto) || monto <= 0) {
+        return res.status(400).json({ error: "Esta guía todavía no tiene un precio para pagar." });
+    }
+
+    try {
+        // Id corto y único de esta orden: el sitio se une con él al socket para enterarse del pago.
+        const ordenId = `guia-${guiaId}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+        // Corto a propósito (mismo motivo que en /crear-qr): si el external_reference se pasa de largo, MP rechaza el pago.
+        const refData = getExternalReference({ id: ordenId, tipoPago: "guia", guia: guiaId, a: nombre, p: apellido });
+
+        console.log(`[QR guía] Orden ${ordenId} | guía ${guiaId} | monto ${monto} | external_reference: ${refData.length} caracteres`);
+
+        const url = `${MP_API}/instore/orders/qr/seller/collectors/${MP_USER_ID}/pos/${MP_POS_ID}/qrs`;
+        const response = await axios.post(url, {
+            external_reference: refData,
+            title: "Desbloqueo de guía",
+            description: `Desbloqueo de la guía ${guia.titulo}`.slice(0, 250),
+            total_amount: monto,
+            items: [{
+                title: String(guia.titulo).slice(0, 250),
+                unit_price: monto,
+                quantity: 1,
+                total_amount: monto,
+                unit_measure: "unit",
+                description: "Guía de ejercicios"
+            }]
+        }, { headers: { Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN?.trim()}` }, timeout: 30000 });
+
+        const qrData = response.data?.qr_data;
+        if (!qrData) throw new Error("Mercado Pago no devolvió qr_data");
+
+        const qrImagen = await QRCode.toDataURL(qrData, { errorCorrectionLevel: "M", margin: 2, width: 420 });
+        res.json({ orden: ordenId, qr_data: qrData, qr_imagen: qrImagen, monto, guia: guia.titulo });
+    } catch (e) {
+        console.error("[QR guía Error]", e.message, JSON.stringify(e.response?.data || {}, null, 2));
+        res.status(500).json({ error: "No pudimos generar el código QR. Probá de nuevo." });
+    }
+});
+
 // 🔔 WEBHOOK
 app.post("/webhook", async (req, res) => {
     const dataId = req.query.id || req.body.data?.id || req.body.id;
@@ -302,7 +378,7 @@ app.post("/webhook", async (req, res) => {
         let paymentId = dataId;
 
         if (topic === "merchant_order" || topic === "topic_merchant_order_wh") {
-            const order = await axios.get(`https://api.mercadopago.com/merchant_orders/${dataId}`, {
+            const order = await axios.get(`${MP_API}/merchant_orders/${dataId}`, {
                 headers: { Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN?.trim()}` }
             });
 
@@ -320,7 +396,7 @@ app.post("/webhook", async (req, res) => {
             }
         }
 
-        const { data } = await axios.get(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
+        const { data } = await axios.get(`${MP_API}/v1/payments/${paymentId}`, {
             headers: { Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN?.trim()}` }
         });
 
@@ -347,6 +423,16 @@ app.post("/webhook", async (req, res) => {
             }
 
             if (meta.id) socketClientes.delete(meta.id);
+
+            // Pago de una GUÍA del Modo Tarea: no se registra en ServidorUsuarios (eso es para clases y packs).
+            // Todavía no se habilita nada solo: queda marcado en los logs con el alumno y la guía.
+            if (meta.tipoPago === "guia") {
+                if (!yaFueProcesado(paymentId)) {
+                    marcarProcesado(paymentId);
+                    console.log(`[GUIA PAGADA] paymentId: ${paymentId} | alumno: ${meta.a} ${meta.p} | guía: ${meta.guia} | monto: ${data.transaction_amount} | orden: ${meta.id}`);
+                }
+                return;
+            }
 
             // MP reenvía notificaciones para el mismo pago (se ve en los logs de
             // merchant_order duplicados). Sin este chequeo, cada reenvío intenta
